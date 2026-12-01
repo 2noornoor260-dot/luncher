@@ -1,4 +1,4 @@
-name: Build PE-Revived Tablet Fix
+name: Build PE-Revived Tablet Fix v2
 
 on:
   workflow_dispatch:
@@ -15,85 +15,121 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build Tablet RRO Fix (bubble_ic_overflow_button)
+      - name: Patch bubble_ic_overflow_button.xml inside NexusLauncherRelease.apk
         run: |
+          set -euo pipefail
           SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           BT=$(ls -d "$SDK"/build-tools/* | sort -V | tail -n 1)
           PLAT=$(ls -d "$SDK"/platforms/android-* | sort -V | tail -n 1)
+          APK="system/system_ext/priv-app/NexusLauncherRelease/NexusLauncherRelease.apk"
           echo "Using build-tools: $BT"
           echo "Using platform: $PLAT"
 
-          echo "=== Original XML tree for diagnostics ==="
-          "$BT/aapt2" dump xmltree \
-            system/system_ext/priv-app/NexusLauncherRelease/NexusLauncherRelease.apk \
-            --file res/drawable/bubble_ic_overflow_button.xml || true
+          echo "=== Diagnostics: checking resource 0x7f06036e and 0x7f060357 ==="
+          "$BT/aapt2" dump resources "$APK" | grep -E "0x7f06036e|0x7f060357" -A 3 || true
 
-          mkdir -p /tmp/rro/res/drawable
-          mkdir -p system/product/overlay/TabletBubbleFix
+          mkdir -p /tmp/patch/res/drawable
 
-          cat << 'EOF' > /tmp/rro/AndroidManifest.xml
+          cat << 'EOF' > /tmp/patch/AndroidManifest.xml
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-              package="com.perevived.tabletbubblefix"
-              android:versionCode="1"
-              android:versionName="1.0">
-              <application android:hasCode="false" />
-              <overlay
-                  android:targetPackage="com.google.android.apps.nexuslauncher"
-                  android:isStatic="true"
-                  android:priority="999" />
+              package="com.tmp.pepatch">
+              <application />
           </manifest>
           EOF
 
-          cat << 'EOF' > /tmp/rro/res/drawable/bubble_ic_overflow_button.xml
+          cat << 'EOF' > /tmp/patch/res/drawable/bubble_ic_overflow_button.xml
           <?xml version="1.0" encoding="utf-8"?>
-          <vector xmlns:android="http://schemas.android.com/apk/res/android"
-              android:width="24dp"
-              android:height="24dp"
-              android:viewportWidth="24"
-              android:viewportHeight="24">
-              <path
-                  android:fillColor="#FF5F6368"
-                  android:pathData="M6,10c-1.1,0 -2,0.9 -2,2s0.9,2 2,2 2,-0.9 2,-2 -0.9,-2 -2,-2zM18,10c-1.1,0 -2,0.9 -2,2s0.9,2 2,2 2,-0.9 2,-2 -0.9,-2 -2,-2zM12,10c-1.1,0 -2,0.9 -2,2s0.9,2 2,2 2,-0.9 2,-2 -0.9,-2 -2,-2z" />
-          </vector>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background>
+                  <shape android:shape="rectangle">
+                      <solid android:color="#FFD3E3FD" />
+                  </shape>
+              </background>
+              <foreground>
+                  <inset android:inset="16dp">
+                      <vector
+                          android:height="24dp"
+                          android:width="24dp"
+                          android:viewportWidth="24"
+                          android:viewportHeight="24">
+                          <path
+                              android:fillColor="#FF1A73E8"
+                              android:pathData="M19,13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z" />
+                      </vector>
+                  </inset>
+              </foreground>
+          </adaptive-icon>
           EOF
 
-          "$BT/aapt2" compile --dir /tmp/rro/res -o /tmp/rro/res.zip
+          "$BT/aapt2" compile --dir /tmp/patch/res -o /tmp/patch/res.zip
           "$BT/aapt2" link \
             -I "$PLAT/android.jar" \
-            --manifest /tmp/rro/AndroidManifest.xml \
+            --manifest /tmp/patch/AndroidManifest.xml \
             --min-sdk-version 30 \
             --target-sdk-version 35 \
-            -o /tmp/rro/unsigned.apk \
-            /tmp/rro/res.zip
+            -o /tmp/patch/dummy.apk \
+            /tmp/patch/res.zip
 
-          keytool -genkeypair -v -keystore /tmp/rro/key.jks \
+          unzip -p /tmp/patch/dummy.apk res/drawable/bubble_ic_overflow_button.xml > /tmp/patch/compiled_bubble.xml
+          test -s /tmp/patch/compiled_bubble.xml
+
+          python3 - << 'PYEOF'
+          import zipfile, re
+
+          orig_apk = "system/system_ext/priv-app/NexusLauncherRelease/NexusLauncherRelease.apk"
+          repacked_apk = "/tmp/patch/repacked.apk"
+          target_entry = "res/drawable/bubble_ic_overflow_button.xml"
+          with open("/tmp/patch/compiled_bubble.xml", "rb") as f:
+              patched_bytes = f.read()
+
+          sig_pattern = re.compile(r"^META-INF/(MANIFEST\.MF|[^/]+\.(SF|RSA|DSA|EC))$", re.IGNORECASE)
+          replaced = False
+
+          with zipfile.ZipFile(orig_apk, "r") as zin, zipfile.ZipFile(repacked_apk, "w") as zout:
+              for info in zin.infolist():
+                  if sig_pattern.match(info.filename):
+                      continue
+                  new_info = zipfile.ZipInfo(filename=info.filename, date_time=info.date_time)
+                  new_info.compress_type = info.compress_type
+                  new_info.external_attr = info.external_attr
+                  if info.filename == target_entry:
+                      new_info.compress_type = zipfile.ZIP_DEFLATED
+                      zout.writestr(new_info, patched_bytes, compress_type=zipfile.ZIP_DEFLATED)
+                      replaced = True
+                  else:
+                      zout.writestr(new_info, zin.read(info.filename), compress_type=new_info.compress_type)
+
+          assert replaced, f"{target_entry} not found inside {orig_apk}!"
+          print(f"Successfully patched {target_entry} ({len(patched_bytes)} bytes)")
+          PYEOF
+
+          "$BT/zipalign" -f -P 16 4 /tmp/patch/repacked.apk /tmp/patch/aligned.apk || \
+          "$BT/zipalign" -f -p 4 /tmp/patch/repacked.apk /tmp/patch/aligned.apk
+
+          keytool -genkeypair -v -keystore /tmp/patch/key.jks \
             -storepass android -keypass android \
-            -alias overlay -keyalg RSA -keysize 2048 -validity 10000 \
+            -alias launcher -keyalg RSA -keysize 2048 -validity 10000 \
             -dname "CN=PERevived, OU=TabletFix, O=Custom, L=NA, ST=NA, C=US"
 
-          "$BT/zipalign" -f 4 /tmp/rro/unsigned.apk /tmp/rro/aligned.apk
           "$BT/apksigner" sign \
-            --ks /tmp/rro/key.jks \
+            --ks /tmp/patch/key.jks \
             --ks-pass pass:android \
             --key-pass pass:android \
             --v1-signing-enabled true \
             --v2-signing-enabled true \
-            --out system/product/overlay/TabletBubbleFix/TabletBubbleFix.apk \
-            /tmp/rro/aligned.apk
+            --v3-signing-enabled true \
+            --out "$APK" \
+            /tmp/patch/aligned.apk
 
-          "$BT/aapt2" dump badging system/product/overlay/TabletBubbleFix/TabletBubbleFix.apk
+          rm -f "${APK}.idsig"
+          "$BT/apksigner" verify --verbose "$APK"
 
-      - name: Patch flags and generate Magisk-native customize.sh
+          echo "=== Verified Patched XML tree inside final APK ==="
+          "$BT/aapt2" dump xmltree "$APK" --file res/drawable/bubble_ic_overflow_button.xml
+
+      - name: Generate Magisk-native customize.sh (Bubbles & Taskbar preserved)
         run: |
-          cat << 'EOF' >> flags
-
-          # Tablet crash prevention
-          cmd device_config put launcher enable_bubble_bar false
-          cmd device_config put systemui enable_bubble_bar false
-          cmd overlay enable --user 0 com.perevived.tabletbubblefix >/dev/null 2>&1 || true
-          EOF
-
           cat << 'EOF' > customize.sh
           #!/system/bin/sh
           REPLACE="
@@ -117,7 +153,7 @@ jobs:
           "
 
           ui_print "**********************************************"
-          ui_print "• PE-Revived (Tablet Fix - Clean Build)"
+          ui_print "• PE-Revived (Tablet Direct APK Patch v2)"
           ui_print "• Android 17 / LineageOS 24"
           ui_print "**********************************************"
 
@@ -135,18 +171,19 @@ jobs:
           set_perm "$MODPATH/flags" 0 0 0755
           set_perm "$MODPATH/service.sh" 0 0 0755
 
-          ui_print "[*] Clearing package cache..."
+          ui_print "[*] Clearing package and resource caches..."
           rm -rf /data/system/package_cache/*
+          rm -rf /data/resource-cache/*
 
-          ui_print "[*] Done! Reboot to apply PE-Revived Tablet Fix."
+          ui_print "[*] Done! Reboot to apply PE-Revived Tablet Fix v2."
           EOF
 
           cp customize.sh setup.sh
           chmod +x flags service.sh customize.sh setup.sh
 
-      - name: Package PE-Revived-TabletFix.zip
+      - name: Package PE-Revived-TabletFix-v2.zip
         run: |
-          zip -r -q "PE-Revived-TabletFix.zip" . \
+          zip -r -q "PE-Revived-TabletFix-v2.zip" . \
             -x '.git/*' '.github/*' '.gitattributes' '.gitignore' \
             'tweaks-app/*' 'Modifications/*' 'screenshots/*' 'shapes/*' 'addon/*' \
             'builder.sh' 'builder_dependencies.sh' \
@@ -162,10 +199,10 @@ jobs:
             'system/system_ext/priv-app/QuickAccessWallet/*' \
             'system/system_ext/etc/permissions/privapp-permissions-com.android.systemui.plugin.globalactions.wallet.xml' \
             'Pixel Launcher Extended*' 'PE-Revived*'
-          ls -lh "PE-Revived-TabletFix.zip"
+          ls -lh "PE-Revived-TabletFix-v2.zip"
 
       - name: Upload Magisk ZIP as Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: PE-Revived-TabletFix
-          path: PE-Revived-TabletFix.zip 
+          name: PE-Revived-TabletFix-v2
+          path: PE-Revived-TabletFix-v2.zip 
