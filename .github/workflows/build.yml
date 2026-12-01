@@ -1,4 +1,4 @@
-name: Build PE-Revived Tablet Fix v2
+name: Build PE-Revived Tablet Fix v3
 
 on:
   workflow_dispatch:
@@ -15,21 +15,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Patch bubble_ic_overflow_button.xml inside NexusLauncherRelease.apk
+      - name: Patch NexusLauncher (Bubble XML + SearchUiManager NPE) & Sign Matching APKs
         run: |
           set -euo pipefail
           SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           BT=$(ls -d "$SDK"/build-tools/* | sort -V | tail -n 1)
           PLAT=$(ls -d "$SDK"/platforms/android-* | sort -V | tail -n 1)
           APK="system/system_ext/priv-app/NexusLauncherRelease/NexusLauncherRelease.apk"
+          WALL_APK="system/system_ext/priv-app/WallpaperPickerGoogleRelease/WallpaperPickerGoogleRelease.apk"
           echo "Using build-tools: $BT"
           echo "Using platform: $PLAT"
 
-          echo "=== Diagnostics: checking resource 0x7f06036e and 0x7f060357 ==="
-          "$BT/aapt2" dump resources "$APK" | grep -E "0x7f06036e|0x7f060357" -A 3 || true
-
           mkdir -p /tmp/patch/res/drawable
 
+          # 1) Compile fixed bubble_ic_overflow_button.xml
           cat << 'EOF' > /tmp/patch/AndroidManifest.xml
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android"
@@ -74,62 +73,205 @@ jobs:
           unzip -p /tmp/patch/dummy.apk res/drawable/bubble_ic_overflow_button.xml > /tmp/patch/compiled_bubble.xml
           test -s /tmp/patch/compiled_bubble.xml
 
-          python3 - << 'PYEOF'
-          import zipfile, re
+          # 2) Download latest Apktool to safely patch SearchUiManager NPE in DEX
+          APKTOOL_URL=$(curl -fsSL https://api.github.com/repos/iBotPeaches/Apktool/releases/latest \
+            | python3 -c "import sys,json; assets=json.load(sys.stdin)['assets']; print([a['browser_download_url'] for a in assets if a['name'].endswith('.jar')][0])")
+          echo "Downloading Apktool: $APKTOOL_URL"
+          curl -fsSL "$APKTOOL_URL" -o /tmp/patch/apktool.jar
 
-          orig_apk = "system/system_ext/priv-app/NexusLauncherRelease/NexusLauncherRelease.apk"
-          repacked_apk = "/tmp/patch/repacked.apk"
-          target_entry = "res/drawable/bubble_ic_overflow_button.xml"
-          with open("/tmp/patch/compiled_bubble.xml", "rb") as f:
-              patched_bytes = f.read()
+          java -jar /tmp/patch/apktool.jar d -r -f "$APK" -o /tmp/patch/apkdec
+
+          # 3) Add null-safety guard before SearchUiManager.createSearchSession()
+          python3 - << 'PYEOF'
+          import os, re, json
+
+          root = "/tmp/patch/apkdec"
+          target_sig = "Landroid/app/search/SearchUiManager;->createSearchSession(Landroid/app/search/SearchContext;)Landroid/app/search/SearchSession;"
+          patched_dexes = set()
+          total_patches = 0
+
+          for dirpath, _, filenames in os.walk(root):
+              for fn in filenames:
+                  if not fn.endswith(".smali"):
+                      continue
+                  fpath = os.path.join(dirpath, fn)
+                  with open(fpath, "r", encoding="utf-8") as f:
+                      content = f.read()
+                  if target_sig not in content:
+                      continue
+
+                  rel = os.path.relpath(fpath, root)
+                  top_dir = rel.split(os.sep)[0]
+                  dex_name = "classes.dex" if top_dir == "smali" else top_dir.replace("smali_", "") + ".dex"
+
+                  lines = content.splitlines(keepends=True)
+                  out_lines = []
+                  in_method = False
+                  method_lines = []
+
+                  def process_method(mlines):
+                      nonlocal total_patches
+                      if not any(target_sig in l for l in mlines):
+                          return mlines
+
+                      header = mlines[0].strip()
+                      m_ret = re.search(r"\)(.+)$", header)
+                      ret_type = m_ret.group(1).strip() if m_ret else "V"
+
+                      new_mlines = []
+                      active_locks = []
+                      for line in mlines:
+                          stripped = line.strip()
+                          m_enter = re.match(r"^monitor-enter\s+([vp]\d+)", stripped)
+                          m_exit = re.match(r"^monitor-exit\s+([vp]\d+)", stripped)
+                          if m_enter:
+                              active_locks.append(m_enter.group(1))
+                          elif m_exit and m_exit.group(1) in active_locks:
+                              active_locks.remove(m_exit.group(1))
+
+                          if target_sig in line:
+                              m_reg = re.search(r"invoke-virtual(?:/range)?\s+\{([vp]\d+)", line)
+                              if not m_reg:
+                                  raise RuntimeError(f"Could not parse receiver register in: {line}")
+                              mgr_reg = m_reg.group(1)
+                              lbl = f":pe_search_ui_ok_{total_patches}"
+                              indent = line[:len(line) - len(line.lstrip())]
+
+                              guard = [f"{indent}if-nez {mgr_reg}, {lbl}\n"]
+                              for lock_reg in reversed(active_locks):
+                                  guard.append(f"{indent}monitor-exit {lock_reg}\n")
+
+                              if ret_type == "V":
+                                  guard.append(f"{indent}return-void\n")
+                              elif ret_type.startswith("L") or ret_type.startswith("["):
+                                  guard.append(f"{indent}return-object {mgr_reg}\n")
+                              else:
+                                  guard.append(f"{indent}const/16 v0, 0x0\n")
+                                  guard.append(f"{indent}return v0\n")
+
+                              guard.append(f"{indent}{lbl}\n")
+                              new_mlines.extend(guard)
+                              total_patches += 1
+
+                          new_mlines.append(line)
+
+                      print(f"=== Patched method in {rel} (ret={ret_type}, locks={active_locks}) ===")
+                      for idx, l in enumerate(new_mlines):
+                          if target_sig in l or ":pe_search_ui_ok_" in l:
+                              start = max(0, idx - 6)
+                              end = min(len(new_mlines), idx + 8)
+                              print("".join(new_mlines[start:end]))
+                              break
+                      return new_mlines
+
+                  for line in lines:
+                      if line.startswith(".method "):
+                          in_method = True
+                          method_lines = [line]
+                      elif in_method:
+                          method_lines.append(line)
+                          if line.startswith(".end method"):
+                              out_lines.extend(process_method(method_lines))
+                              in_method = False
+                              method_lines = []
+                      else:
+                          out_lines.append(line)
+
+                  with open(fpath, "w", encoding="utf-8") as f:
+                      f.writelines(out_lines)
+                  patched_dexes.add(dex_name)
+
+          assert total_patches > 0, "No SearchUiManager.createSearchSession call found to patch!"
+          print(f"Total patched call sites: {total_patches}, affected dexes: {sorted(patched_dexes)}")
+          with open("/tmp/patch/patched_dexes.json", "w") as f:
+              json.dump(sorted(patched_dexes), f)
+          PYEOF
+
+          java -jar /tmp/patch/apktool.jar b /tmp/patch/apkdec -o /tmp/patch/apkrebuilt.apk
+
+          # 4) Inject ONLY patched bubble XML + patched DEX(es) into original NexusLauncherRelease.apk
+          #    and strip old signatures from WallpaperPickerGoogleRelease.apk for matching re-signing
+          python3 - << 'PYEOF'
+          import zipfile, re, json
 
           sig_pattern = re.compile(r"^META-INF/(MANIFEST\.MF|[^/]+\.(SF|RSA|DSA|EC))$", re.IGNORECASE)
-          replaced = False
 
-          with zipfile.ZipFile(orig_apk, "r") as zin, zipfile.ZipFile(repacked_apk, "w") as zout:
+          with open("/tmp/patch/patched_dexes.json") as f:
+              patched_dexes = set(json.load(f))
+          with open("/tmp/patch/compiled_bubble.xml", "rb") as f:
+              patched_bubble = f.read()
+
+          rebuilt_dex_bytes = {}
+          with zipfile.ZipFile("/tmp/patch/apkrebuilt.apk", "r") as zreb:
+              for d in patched_dexes:
+                  rebuilt_dex_bytes[d] = zreb.read(d)
+
+          orig_apk = "system/system_ext/priv-app/NexusLauncherRelease/NexusLauncherRelease.apk"
+          target_xml = "res/drawable/bubble_ic_overflow_button.xml"
+          replaced_xml = False
+          replaced_dexes = set()
+
+          with zipfile.ZipFile(orig_apk, "r") as zin, zipfile.ZipFile("/tmp/patch/nexus_repacked.apk", "w") as zout:
               for info in zin.infolist():
                   if sig_pattern.match(info.filename):
                       continue
                   new_info = zipfile.ZipInfo(filename=info.filename, date_time=info.date_time)
                   new_info.compress_type = info.compress_type
                   new_info.external_attr = info.external_attr
-                  if info.filename == target_entry:
+                  if info.filename == target_xml:
                       new_info.compress_type = zipfile.ZIP_DEFLATED
-                      zout.writestr(new_info, patched_bytes, compress_type=zipfile.ZIP_DEFLATED)
-                      replaced = True
+                      zout.writestr(new_info, patched_bubble, compress_type=zipfile.ZIP_DEFLATED)
+                      replaced_xml = True
+                  elif info.filename in rebuilt_dex_bytes:
+                      zout.writestr(new_info, rebuilt_dex_bytes[info.filename], compress_type=new_info.compress_type)
+                      replaced_dexes.add(info.filename)
                   else:
                       zout.writestr(new_info, zin.read(info.filename), compress_type=new_info.compress_type)
 
-          assert replaced, f"{target_entry} not found inside {orig_apk}!"
-          print(f"Successfully patched {target_entry} ({len(patched_bytes)} bytes)")
+          assert replaced_xml, "Failed to replace bubble XML"
+          assert replaced_dexes == patched_dexes, f"Dex mismatch: {replaced_dexes} vs {patched_dexes}"
+
+          wall_apk = "system/system_ext/priv-app/WallpaperPickerGoogleRelease/WallpaperPickerGoogleRelease.apk"
+          with zipfile.ZipFile(wall_apk, "r") as zin, zipfile.ZipFile("/tmp/patch/wall_repacked.apk", "w") as zout:
+              for info in zin.infolist():
+                  if sig_pattern.match(info.filename):
+                      continue
+                  new_info = zipfile.ZipInfo(filename=info.filename, date_time=info.date_time)
+                  new_info.compress_type = info.compress_type
+                  new_info.external_attr = info.external_attr
+                  zout.writestr(new_info, zin.read(info.filename), compress_type=new_info.compress_type)
+
+          print("Repacked both NexusLauncherRelease and WallpaperPickerGoogleRelease cleanly.")
           PYEOF
 
-          "$BT/zipalign" -f -P 16 4 /tmp/patch/repacked.apk /tmp/patch/aligned.apk || \
-          "$BT/zipalign" -f -p 4 /tmp/patch/repacked.apk /tmp/patch/aligned.apk
-
+          # 5) Generate ONE keystore and sign BOTH APKs so shared signature permissions work
           keytool -genkeypair -v -keystore /tmp/patch/key.jks \
             -storepass android -keypass android \
             -alias launcher -keyalg RSA -keysize 2048 -validity 10000 \
             -dname "CN=PERevived, OU=TabletFix, O=Custom, L=NA, ST=NA, C=US"
 
+          "$BT/zipalign" -f -P 16 4 /tmp/patch/nexus_repacked.apk /tmp/patch/nexus_aligned.apk || \
+          "$BT/zipalign" -f -p 4 /tmp/patch/nexus_repacked.apk /tmp/patch/nexus_aligned.apk
           "$BT/apksigner" sign \
-            --ks /tmp/patch/key.jks \
-            --ks-pass pass:android \
-            --key-pass pass:android \
-            --v1-signing-enabled true \
-            --v2-signing-enabled true \
-            --v3-signing-enabled true \
-            --out "$APK" \
-            /tmp/patch/aligned.apk
-
+            --ks /tmp/patch/key.jks --ks-pass pass:android --key-pass pass:android \
+            --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true \
+            --out "$APK" /tmp/patch/nexus_aligned.apk
           rm -f "${APK}.idsig"
           "$BT/apksigner" verify --verbose "$APK"
 
-          echo "=== Verified Patched XML tree inside final APK ==="
-          "$BT/aapt2" dump xmltree "$APK" --file res/drawable/bubble_ic_overflow_button.xml
+          "$BT/zipalign" -f -P 16 4 /tmp/patch/wall_repacked.apk /tmp/patch/wall_aligned.apk || \
+          "$BT/zipalign" -f -p 4 /tmp/patch/wall_repacked.apk /tmp/patch/wall_aligned.apk
+          "$BT/apksigner" sign \
+            --ks /tmp/patch/key.jks --ks-pass pass:android --key-pass pass:android \
+            --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true \
+            --out "$WALL_APK" /tmp/patch/wall_aligned.apk
+          rm -f "${WALL_APK}.idsig"
+          "$BT/apksigner" verify --verbose "$WALL_APK"
 
-      - name: Generate Magisk-native customize.sh (Bubbles & Taskbar preserved)
+      - name: Update flags and generate Magisk-native customize.sh
         run: |
+          sed -i 's/enable_one_search true/enable_one_search false/g' flags
+
           cat << 'EOF' > customize.sh
           #!/system/bin/sh
           REPLACE="
@@ -153,8 +295,8 @@ jobs:
           "
 
           ui_print "**********************************************"
-          ui_print "• PE-Revived (Tablet Direct APK Patch v2)"
-          ui_print "• Android 17 / LineageOS 24"
+          ui_print "• PE-Revived (Tablet Direct Patch v3)"
+          ui_print "• Bubble XML + SearchUiManager NPE + Wallpaper Sig"
           ui_print "**********************************************"
 
           sdk_version=$(getprop ro.build.version.sdk)
@@ -175,15 +317,15 @@ jobs:
           rm -rf /data/system/package_cache/*
           rm -rf /data/resource-cache/*
 
-          ui_print "[*] Done! Reboot to apply PE-Revived Tablet Fix v2."
+          ui_print "[*] Done! Reboot to apply PE-Revived Tablet Fix v3."
           EOF
 
           cp customize.sh setup.sh
           chmod +x flags service.sh customize.sh setup.sh
 
-      - name: Package PE-Revived-TabletFix-v2.zip
+      - name: Package PE-Revived-TabletFix-v3.zip
         run: |
-          zip -r -q "PE-Revived-TabletFix-v2.zip" . \
+          zip -r -q "PE-Revived-TabletFix-v3.zip" . \
             -x '.git/*' '.github/*' '.gitattributes' '.gitignore' \
             'tweaks-app/*' 'Modifications/*' 'screenshots/*' 'shapes/*' 'addon/*' \
             'builder.sh' 'builder_dependencies.sh' \
@@ -199,10 +341,10 @@ jobs:
             'system/system_ext/priv-app/QuickAccessWallet/*' \
             'system/system_ext/etc/permissions/privapp-permissions-com.android.systemui.plugin.globalactions.wallet.xml' \
             'Pixel Launcher Extended*' 'PE-Revived*'
-          ls -lh "PE-Revived-TabletFix-v2.zip"
+          ls -lh "PE-Revived-TabletFix-v3.zip"
 
       - name: Upload Magisk ZIP as Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: PE-Revived-TabletFix-v2
-          path: PE-Revived-TabletFix-v2.zip 
+          name: PE-Revived-TabletFix-v3
+          path: PE-Revived-TabletFix-v3.zip 
