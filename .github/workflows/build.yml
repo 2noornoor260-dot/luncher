@@ -1,4 +1,4 @@
-name: Build PE-Revived Tablet Fix v3.1
+name: Build PE-Revived Tablet Fix v3.2 (Modular)
 
 on:
   workflow_dispatch:
@@ -313,10 +313,158 @@ jobs:
           rm -f "${WALL_APK}.idsig"
           "$BT/apksigner" verify --verbose "$WALL_APK"
 
-      - name: Update flags and generate Magisk-native customize.sh
+      - name: Build v3.2 Modern Sysconfig XMLs & Safe SystemUI/Lockscreen RRO Overlay
         run: |
-          sed -i 's/enable_one_search true/enable_one_search false/g' flags
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          BT=$(ls -d "$SDK"/build-tools/* | sort -V | tail -n 1)
+          PLAT=$(ls -d "$SDK"/platforms/android-* | sort -V | tail -n 1)
 
+          mkdir -p system/product/etc/sysconfig \
+                   system/product/overlay \
+                   /tmp/rro/res/values
+
+          # 1) Modern Pixel & Pixel Tablet sysconfig XMLs (safe for Play Integrity & Banking)
+          rm -f system/product/etc/sysconfig/pixel_2016_exclusive.xml
+
+          cat << 'EOF' > system/product/etc/sysconfig/pixel_experience_modern.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <config>
+              <feature name="com.google.android.feature.GOOGLE_BUILD" />
+              <feature name="com.google.android.feature.GOOGLE_EXPERIENCE" />
+              <feature name="com.google.android.feature.PIXEL_EXPERIENCE" />
+              <feature name="com.google.android.feature.PIXEL_2017_EXPERIENCE" />
+              <feature name="com.google.android.feature.PIXEL_2018_EXPERIENCE" />
+              <feature name="com.google.android.feature.PIXEL_2019_EXPERIENCE" />
+              <feature name="com.google.android.feature.PIXEL_2019_MIDYEAR_EXPERIENCE" />
+              <feature name="com.google.android.feature.PIXEL_2020_EXPERIENCE" />
+              <feature name="com.google.android.feature.PIXEL_2020_MIDYEAR_EXPERIENCE" />
+              <feature name="com.google.android.feature.PIXEL_2021_EXPERIENCE" />
+              <feature name="com.google.android.feature.PIXEL_2021_MIDYEAR_EXPERIENCE" />
+              <feature name="com.google.android.feature.PIXEL_2022_EXPERIENCE" />
+              <feature name="com.google.android.feature.PIXEL_2022_MIDYEAR_EXPERIENCE" />
+              <feature name="com.google.android.feature.PIXEL_2023_EXPERIENCE" />
+              <feature name="com.google.android.feature.PIXEL_2023_MIDYEAR_EXPERIENCE" />
+              <feature name="com.google.android.feature.PIXEL_2024_EXPERIENCE" />
+              <feature name="com.google.android.feature.PIXEL_2024_MIDYEAR_EXPERIENCE" />
+              <feature name="com.google.android.feature.PIXEL_TABLET_2023_EXPERIENCE" />
+              <feature name="com.google.android.apps.photos.PIXEL_2019_PRELOAD" />
+              <feature name="com.google.android.apps.photos.PIXEL_2020_MIDYEAR_PRELOAD" />
+              <feature name="com.google.android.apps.photos.PIXEL_2021_MIDYEAR_PRELOAD" />
+          </config>
+          EOF
+
+          cat << 'EOF' > system/product/etc/sysconfig/pixel_experience_safe.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <config>
+              <feature name="com.google.android.feature.EXCHANGE_6_2" />
+              <feature name="com.google.android.feature.TURBO_PRELOAD" />
+              <feature name="com.google.android.feature.WELLBEING" />
+              <feature name="com.google.android.feature.NEXT_GENERATION_ASSISTANT" />
+              <feature name="com.google.android.feature.ADAPTIVE_CHARGING" />
+          </config>
+          EOF
+
+          # 2) Build & sign non-static SystemUI / Lockscreen RRO Overlay (bootloop-safe)
+          cat << 'EOF' > /tmp/rro/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="com.perevived.overlay.sysui.lockscreen"
+              android:versionCode="1"
+              android:versionName="1.0">
+              <application android:hasCode="false" android:label="PE SystemUI &amp; Lockscreen Polish" />
+              <overlay
+                  android:targetPackage="com.android.systemui"
+                  android:isStatic="false"
+                  android:priority="100" />
+          </manifest>
+          EOF
+
+          cat << 'EOF' > /tmp/rro/res/values/bools.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <bool name="config_showActivity">false</bool>
+              <bool name="config_enableLockScreenRotation">true</bool>
+          </resources>
+          EOF
+
+          cat << 'EOF' > /tmp/rro/res/values/dimens.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <dimen name="notification_corner_radius">24dp</dimen>
+              <dimen name="qs_corner_radius">24dp</dimen>
+          </resources>
+          EOF
+
+          "$BT/aapt2" compile --dir /tmp/rro/res -o /tmp/rro/res.zip
+          "$BT/aapt2" link \
+            -I "$PLAT/android.jar" \
+            --manifest /tmp/rro/AndroidManifest.xml \
+            --min-sdk-version 30 \
+            --target-sdk-version 35 \
+            -o /tmp/rro/unsigned.apk \
+            /tmp/rro/res.zip
+
+          "$BT/zipalign" -f -p 4 /tmp/rro/unsigned.apk /tmp/rro/aligned.apk
+          "$BT/apksigner" sign \
+            --ks /tmp/patch/key.jks --ks-pass pass:android --key-pass pass:android \
+            --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true \
+            --out system/product/overlay/SystemUILockscreenOverlay.apk \
+            /tmp/rro/aligned.apk
+          rm -f system/product/overlay/SystemUILockscreenOverlay.apk.idsig
+          "$BT/apksigner" verify --verbose system/product/overlay/SystemUILockscreenOverlay.apk
+
+          # Log available optional components in repo for build diagnostics
+          echo "=== Available shapes ==="
+          find shapes -maxdepth 3 2>/dev/null || echo "No shapes folder found"
+          echo "=== Available overlays ==="
+          find system/product/overlay -maxdepth 2 2>/dev/null || true
+
+      - name: Update flags, service.sh, module.prop and generate Volume-Key customize.sh
+        run: |
+          set -euo pipefail
+
+          # 1) Fixed flags script for Android 17 (prevents silent stdin failure)
+          cat << 'EOF' > flags
+          #!/system/bin/sh
+          cmd device_config set_sync_disabled_for_tests persistent </dev/null >/dev/null 2>&1
+          cmd device_config put launcher enable_one_search false </dev/null >/dev/null 2>&1
+          cmd device_config put launcher com.android.launcher3.enable_responsive_workspace true </dev/null >/dev/null 2>&1
+          EOF
+
+          # 2) Updated service.sh (runs flags + optional Lockscreen/SystemUI tweaks if chosen)
+          cat << 'EOF' > service.sh
+          #!/system/bin/sh
+          MODDIR=${0%/*}
+
+          loop_count=0
+          while true; do
+            boot=$(getprop sys.boot_completed)
+            if [ "$boot" = "1" ] && [ -d /data/data ]; then
+              sleep 6
+              break
+            fi
+            if [ "$loop_count" -gt 30 ]; then
+              break
+            fi
+            sleep 5
+            loop_count=$((loop_count + 1))
+          done
+
+          if [ -f "$MODDIR/first" ]; then
+            rm -rf "$MODDIR/first"
+          fi
+
+          [ -x "$MODDIR/flags" ] && "$MODDIR/flags"
+
+          if [ -f "$MODDIR/.enable_sysui_tweaks" ]; then
+            cmd overlay enable com.perevived.overlay.sysui.lockscreen </dev/null >/dev/null 2>&1
+            su 2000 -c "settings put secure lockscreen_use_double_line_clock 1" </dev/null >/dev/null 2>&1
+            su 2000 -c "settings put secure lock_screen_show_notifications 1" </dev/null >/dev/null 2>&1
+          fi
+          EOF
+
+          # 3) Interactive Magisk customize.sh with Volume-Key selector
           cat << 'EOF' > customize.sh
           #!/system/bin/sh
           REPLACE="
@@ -339,9 +487,29 @@ jobs:
           /system/system_ext/priv-app/WallpaperPickerGoogleRelease
           "
 
+          choose_vol() {
+            local end_t now out
+            end_t=$(( $(date +%s) + 25 ))
+            while true; do
+              now=$(date +%s)
+              [ "$now" -ge "$end_t" ] && return 1
+              if command -v timeout >/dev/null 2>&1; then
+                out=$(timeout $((end_t - now)) getevent -lc 1 2>/dev/null)
+              else
+                out=$(getevent -lc 1 2>/dev/null)
+              fi
+              case "$out" in
+                *KEY_VOLUMEUP*DOWN*)   sleep 1; return 0 ;;
+                *KEY_VOLUMEDOWN*DOWN*) sleep 1; return 1 ;;
+              esac
+            done
+          }
+
           ui_print "**********************************************"
-          ui_print "• PE-Revived (Tablet Direct Patch v3.1)"
+          ui_print "• PE-Revived (Tablet Fix v3.2 Modular)"
           ui_print "• Bubble XML + SearchUiManager NPE + Wallpaper Sig"
+          ui_print "• Vol+ = YES (Install) | Vol- = NO (Skip)"
+          ui_print "  (Auto-skip after 25s if no key pressed)"
           ui_print "**********************************************"
 
           sdk_version=$(getprop ro.build.version.sdk)
@@ -349,7 +517,89 @@ jobs:
             abort "Error: Requires Android 17 (SDK 37), found SDK $sdk_version"
           fi
 
+          # [1/5] Icon Shapes Overlays
+          ui_print " "
+          ui_print "[1/5] Install Icon Shapes overlays?"
+          if choose_vol; then
+            ui_print "  -> Installing Icon Shapes overlays..."
+            if [ -d "$MODPATH/shapes" ]; then
+              mkdir -p "$MODPATH/system/product/overlay"
+              count=0
+              for apk in $(find "$MODPATH/shapes" -type f -name "*.apk" 2>/dev/null); do
+                base=$(basename "$apk")
+                if [ -f "$MODPATH/system/product/overlay/$base" ]; then
+                  parent=$(basename "$(dirname "$apk")")
+                  cp -f "$apk" "$MODPATH/system/product/overlay/${parent}_${base}"
+                else
+                  cp -f "$apk" "$MODPATH/system/product/overlay/$base"
+                fi
+                count=$((count + 1))
+              done
+              ui_print "  -> Installed $count Icon Shape APK(s)."
+              rm -rf "$MODPATH/shapes"
+            else
+              ui_print "  -> Note: No shapes folder found in package."
+            fi
+          else
+            ui_print "  -> Skipping Icon Shapes"
+            rm -rf "$MODPATH/shapes" \
+                   "$MODPATH"/system/product/overlay/*IconShape* \
+                   "$MODPATH"/system/system_ext/overlay/*IconShape* 2>/dev/null
+          fi
+
+          # [2/5] PixelLauncherMods
+          ui_print " "
+          ui_print "[2/5] Install PixelLauncherMods (Icon Packs & Hide Apps)?"
+          if choose_vol; then
+            ui_print "  -> Keeping PixelLauncherMods"
+          else
+            ui_print "  -> Skipping PixelLauncherMods"
+            rm -rf "$MODPATH/system/product/priv-app/PixelLauncherMods" \
+                   "$MODPATH/system/product/overlay/PixelLauncherModsOverlay" \
+                   "$MODPATH/system/product/etc/permissions/privapp-permissions-com.kieronquinn.app.pixellaunchermods.xml" 2>/dev/null
+          fi
+
+          # [3/5] Extended Themed Icons Overlay
+          ui_print " "
+          ui_print "[3/5] Install Extended Themed Icons Overlay?"
+          if choose_vol; then
+            ui_print "  -> Keeping ThemedIconsOverlay & TeamFiles"
+          else
+            ui_print "  -> Skipping ThemedIconsOverlay"
+            rm -rf "$MODPATH/system/product/overlay/ThemedIconsOverlay" \
+                   "$MODPATH"/system/product/overlay/TeamFiles* 2>/dev/null
+          fi
+
+          # [4/5] Modern Pixel Features Sysconfig
+          ui_print " "
+          ui_print "[4/5] Install Modern Pixel & Tablet Features Sysconfig?"
+          ui_print "      (Safe XMLs - preserves Play Integrity & Banking)"
+          if choose_vol; then
+            ui_print "  -> Keeping Modern Pixel Sysconfig XMLs"
+          else
+            ui_print "  -> Skipping Modern Pixel Sysconfig XMLs"
+            rm -f "$MODPATH/system/product/etc/sysconfig/pixel_experience_modern.xml" \
+                  "$MODPATH/system/product/etc/sysconfig/pixel_experience_safe.xml" 2>/dev/null
+          fi
+
+          # [5/5] Safe Lockscreen & SystemUI Tweaks
+          ui_print " "
+          ui_print "[5/5] Enable Lockscreen & SystemUI safe tweaks?"
+          ui_print "      (Double-Line Clock + RRO Polish, Bubble-safe)"
+          if choose_vol; then
+            ui_print "  -> Enabling Lockscreen & SystemUI tweaks"
+            touch "$MODPATH/.enable_sysui_tweaks"
+          else
+            ui_print "  -> Skipping Lockscreen & SystemUI tweaks"
+            rm -f "$MODPATH/system/product/overlay/SystemUILockscreenOverlay.apk" 2>/dev/null
+          fi
+
+          # Always strip Android System Intelligence to protect 3GB RAM
+          rm -rf "$MODPATH"/system/product/priv-app/AndroidSystemIntelligence* \
+                 "$MODPATH"/system/system_ext/priv-app/AndroidSystemIntelligence* 2>/dev/null
+
           if [ -f "$MODPATH/apps/PE-Tweaks.apk" ]; then
+            ui_print " "
             ui_print "[*] Installing PE Tweaks app..."
             pm install -r "$MODPATH/apps/PE-Tweaks.apk" >/dev/null 2>&1 || true
           fi
@@ -362,34 +612,36 @@ jobs:
           rm -rf /data/system/package_cache/*
           rm -rf /data/resource-cache/*
 
-          ui_print "[*] Done! Reboot to apply PE-Revived Tablet Fix v3.1."
+          ui_print " "
+          ui_print "[*] Done! Reboot to apply PE-Revived Tablet Fix v3.2."
           EOF
+
+          # Bump module.prop version if present
+          if [ -f module.prop ]; then
+            sed -i 's/^version=.*/version=v3.2-TabletFix/' module.prop
+            sed -i 's/^versionCode=.*/versionCode=320/' module.prop
+          fi
 
           cp customize.sh setup.sh
           chmod +x flags service.sh customize.sh setup.sh
 
-      - name: Package PE-Revived-TabletFix-v3.1.zip
+      - name: Package PE-Revived-TabletFix-v3.2.zip
         run: |
-          zip -r -q "PE-Revived-TabletFix-v3.1.zip" . \
+          zip -r -q "PE-Revived-TabletFix-v3.2.zip" . \
             -x '.git/*' '.github/*' '.gitattributes' '.gitignore' \
-            'tweaks-app/*' 'Modifications/*' 'screenshots/*' 'shapes/*' 'addon/*' \
+            'tweaks-app/*' 'Modifications/*' 'screenshots/*' 'addon/*' \
             'builder.sh' 'builder_dependencies.sh' \
             'banner.png' 'banner.jpg' 'banner2.jpg' 'changelog.md' 'logo.png' \
             'online_setup.sh' 'offline_setup.sh' 'manual_setup.sh' 'config.txt' \
             'customize_setup.sh' 'manual_installer_instructions.md' 'README.md' \
             'ROADMAP.md' 'update.json' \
-            'system/product/priv-app/PixelLauncherMods/*' \
-            'system/product/overlay/PixelLauncherModsOverlay/*' \
-            'system/product/etc/permissions/privapp-permissions-com.kieronquinn.app.pixellaunchermods.xml' \
-            'system/product/overlay/ThemedIconsOverlay/*' \
-            'system/product/overlay/TeamFiles*' \
             'system/system_ext/priv-app/QuickAccessWallet/*' \
             'system/system_ext/etc/permissions/privapp-permissions-com.android.systemui.plugin.globalactions.wallet.xml' \
             'Pixel Launcher Extended*' 'PE-Revived*'
-          ls -lh "PE-Revived-TabletFix-v3.1.zip"
+          ls -lh "PE-Revived-TabletFix-v3.2.zip"
 
       - name: Upload Magisk ZIP as Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: PE-Revived-TabletFix-v3.1
-          path: PE-Revived-TabletFix-v3.1.zip 
+          name: PE-Revived-TabletFix-v3.2
+          path: PE-Revived-TabletFix-v3.2.zip
