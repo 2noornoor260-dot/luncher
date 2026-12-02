@@ -420,7 +420,7 @@ jobs:
           echo "=== Available overlays ==="
           find system/product/overlay -maxdepth 2 2>/dev/null || true
 
-      - name: Update flags, service.sh, module.prop and generate Volume-Key customize.sh
+      - name: Update flags, service.sh, sepolicy.rule, module.prop and generate Volume-Key customize.sh
         run: |
           set -euo pipefail
 
@@ -432,7 +432,14 @@ jobs:
           cmd device_config put launcher com.android.launcher3.enable_responsive_workspace true </dev/null >/dev/null 2>&1
           EOF
 
-          # 2) Updated service.sh (runs flags + optional Lockscreen/SystemUI tweaks if chosen)
+          # 2) Permanent SELinux rule so PixelLauncherMods (priv_app_36) can reach Magisk on Android 17
+          cat << 'EOF' > sepolicy.rule
+          allow priv_app_36 magisk unix_stream_socket { connectto read write getattr getopt setattr }
+          allow priv_app_36 magisk fifo_file { read write getattr ioctl }
+          allow priv_app_36 magisk fd use
+          EOF
+
+          # 3) Updated service.sh (runs flags + optional Lockscreen/SystemUI tweaks if chosen)
           cat << 'EOF' > service.sh
           #!/system/bin/sh
           MODDIR=${0%/*}
@@ -464,7 +471,7 @@ jobs:
           fi
           EOF
 
-          # 3) Interactive Magisk customize.sh with Volume-Key selector
+          # 4) Interactive Magisk customize.sh with Volume-Key selector
           cat << 'EOF' > customize.sh
           #!/system/bin/sh
           REPLACE="
@@ -551,12 +558,13 @@ jobs:
           ui_print " "
           ui_print "[2/5] Install PixelLauncherMods (Icon Packs & Hide Apps)?"
           if choose_vol; then
-            ui_print "  -> Keeping PixelLauncherMods"
+            ui_print "  -> Keeping PixelLauncherMods + SELinux rule"
           else
             ui_print "  -> Skipping PixelLauncherMods"
             rm -rf "$MODPATH/system/product/priv-app/PixelLauncherMods" \
                    "$MODPATH/system/product/overlay/PixelLauncherModsOverlay" \
-                   "$MODPATH/system/product/etc/permissions/privapp-permissions-com.kieronquinn.app.pixellaunchermods.xml" 2>/dev/null
+                   "$MODPATH/system/product/etc/permissions/privapp-permissions-com.kieronquinn.app.pixellaunchermods.xml" \
+                   "$MODPATH/sepolicy.rule" 2>/dev/null
           fi
 
           # [3/5] Extended Themed Icons Overlay
@@ -616,10 +624,11 @@ jobs:
           ui_print "[*] Done! Reboot to apply PE-Revived Tablet Fix v3.2."
           EOF
 
-          # Bump module.prop version if present
+          # Bump module.prop version and strip updateJson so Magisk won't overwrite our patched build
           if [ -f module.prop ]; then
             sed -i 's/^version=.*/version=v3.2-TabletFix/' module.prop
             sed -i 's/^versionCode=.*/versionCode=320/' module.prop
+            sed -i '/^updateJson=/d' module.prop
           fi
 
           cp customize.sh setup.sh
